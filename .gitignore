@@ -9,3 +9,6 @@ Thumbs.db
 Desktop.ini
 .vscode/
 .idea/
+
+# 发布压缩包（由 git archive 生成，不入库）
+*.zip
