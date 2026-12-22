@@ -1,0 +1,11 @@
+# 个人笔记，不进入版本库
+notes.md
+
+# 保存时产生的临时文件
+.QuickNote-*.tmp
+
+# 系统与编辑器
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

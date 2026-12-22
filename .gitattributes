@@ -1,0 +1,4 @@
+# 保留脚本原始字节（QuickNote.ps1 为 UTF-8 BOM + CRLF），
+# 避免换行转换影响 Windows PowerShell 5.1 读取中文。
+*.ps1 -text
+*.cmd -text
