@@ -127,6 +127,104 @@ function Save-Note {
     }
 }
 
+function Get-DateQueryInfo {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
+
+    # 只有“整行看起来就是日期”时才当作查询，避免误伤普通笔记。
+    $value = $Text.Trim()
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+    $styles = [System.Globalization.DateTimeStyles]::None
+    $parsed = [datetime]::MinValue
+
+    if ($value -match '^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$') {
+        $normalized = $value -replace '[/.]', '-'
+        $format = 'yyyy-M-d'
+    } elseif ($value -match '^\d{4}年\d{1,2}月\d{1,2}日$') {
+        $normalized = $value -replace '年', '-' -replace '月', '-' -replace '日', ''
+        $format = 'yyyy-M-d'
+    } elseif ($value -match '^\d{8}$') {
+        $normalized = $value
+        $format = 'yyyyMMdd'
+    } else {
+        return [pscustomobject]@{ LooksLikeDate = $false; Date = $null }
+    }
+
+    if ([datetime]::TryParseExact($normalized, $format, $invariant, $styles, [ref]$parsed)) {
+        return [pscustomobject]@{ LooksLikeDate = $true; Date = $parsed.Date }
+    }
+    return [pscustomobject]@{ LooksLikeDate = $true; Date = $null }
+}
+
+function Find-NoteEntriesByDate {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][datetime]$Date
+    )
+
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    if (-not [System.IO.File]::Exists($Path)) {
+        return ,$result
+    }
+
+    $dateText = $Date.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+    $content = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    $lines = $content -split '\r\n|\n|\r'
+    $headingPattern = '^## 保存时间：(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\s*$'
+    $current = $null
+
+    foreach ($line in $lines) {
+        if ($line -match $headingPattern) {
+            if ($null -ne $current -and $current.DateText -eq $dateText) {
+                [void]$result.Add($current)
+            }
+            $bodyLines = New-Object 'System.Collections.Generic.List[string]'
+            $current = [pscustomobject]@{
+                Timestamp = $Matches[1] + ' ' + $Matches[2]
+                DateText  = $Matches[1]
+                Lines     = $bodyLines
+            }
+        } elseif ($null -ne $current) {
+            [void]$current.Lines.Add($line)
+        }
+    }
+    if ($null -ne $current -and $current.DateText -eq $dateText) {
+        [void]$result.Add($current)
+    }
+    return ,$result
+}
+
+function Show-NoteEntries {
+    param(
+        [Parameter(Mandatory = $true)]$Entries,
+        [Parameter(Mandatory = $true)][datetime]$Date
+    )
+
+    $dateText = $Date.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+    Write-Host ''
+    Write-Host ('  ' + $dateText + ' 的记录（共 ' + $Entries.Count + ' 条）') -ForegroundColor Cyan
+    $number = 0
+    foreach ($entry in $Entries) {
+        $number++
+        Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
+        Write-Host ('  [' + $number + '] 保存时间：' + $entry.Timestamp) -ForegroundColor Cyan
+
+        # 去掉记录之间用于分隔的首尾空行，保留正文内部的空行。
+        $body = @($entry.Lines)
+        $first = 0
+        $last = $body.Count - 1
+        while ($first -le $last -and [string]::IsNullOrWhiteSpace($body[$first])) { $first++ }
+        while ($last -ge $first -and [string]::IsNullOrWhiteSpace($body[$last])) { $last-- }
+
+        if ($first -le $last) {
+            Write-Host ''
+            for ($i = $first; $i -le $last; $i++) {
+                Write-Host ('  ' + $body[$i])
+            }
+        }
+    }
+    Write-Host ''
+}
+
 function Start-QuickNote {
     $notePath = Join-Path -Path $PSScriptRoot -ChildPath 'notes.md'
     try {
@@ -137,6 +235,7 @@ function Start-QuickNote {
     Write-Host '  QUICK NOTE  /  随手记' -ForegroundColor Cyan
     Write-Host '  ------------------------------------------------------------' -ForegroundColor DarkGray
     Write-Host '  一行一句，想写多少行都可以。'
+    Write-Host '  查某天的记录：直接输入日期（如 2026-12-22）并回车。'
     Write-Host '  在最后单独输入 / 或 \ 并回车，就会保存并退出。'
     Write-Host '  也可以把 / 或 \ 直接写在最后一句的末尾。'
     Write-Host '  只去掉最后这个终止符，前面输入的斜杠、反斜杠都会保留。'
@@ -149,7 +248,7 @@ function Start-QuickNote {
     $lines = New-Object 'System.Collections.Generic.List[string]'
 
     while ($true) {
-        Write-Host '  记 > ' -ForegroundColor Cyan -NoNewline
+        Write-Host '  记 / 查 > ' -ForegroundColor Cyan -NoNewline
         $line = [Console]::ReadLine()
 
         if ($null -eq $line) {
@@ -159,6 +258,31 @@ function Start-QuickNote {
             Write-ClosingHint
             $script:QuickNoteExitCode = 0
             return
+        }
+
+        # 输入纯日期时查询当天记录（只读），查看后回到输入提示，不打断正在写的内容。
+        $queryInfo = Get-DateQueryInfo -Text $line
+        if ($queryInfo.LooksLikeDate) {
+            if ($null -eq $queryInfo.Date) {
+                Write-Host '  日期无效，请按 YYYY-MM-DD 输入（例如 2026-12-22）。' -ForegroundColor Yellow
+                continue
+            }
+            try {
+                $entries = Find-NoteEntriesByDate -Path $notePath -Date $queryInfo.Date
+                if ($entries.Count -eq 0) {
+                    if (-not [System.IO.File]::Exists($notePath)) {
+                        Write-Host '  还没有笔记文件，暂时没有可以查看的记录。' -ForegroundColor Yellow
+                    } else {
+                        $dateText = $queryInfo.Date.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+                        Write-Host ('  没有找到 ' + $dateText + ' 的记录。') -ForegroundColor Yellow
+                    }
+                } else {
+                    Show-NoteEntries -Entries $entries -Date $queryInfo.Date
+                }
+            } catch {
+                Write-Host ('  查看失败：' + $_.Exception.Message) -ForegroundColor Red
+            }
+            continue
         }
 
         # 终止符 = 行末最后一个非空白字符是 / 或 \。
